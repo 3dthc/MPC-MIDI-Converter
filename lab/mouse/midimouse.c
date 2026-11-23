@@ -30,6 +30,7 @@ __asm__(".symver dlvsym,dlvsym@GLIBC_2.4");
 #include <fcntl.h>
 #include <linux/input.h>
 #include <poll.h>
+#include <sys/inotify.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <time.h>
@@ -297,9 +298,31 @@ static void scan_mice(void) {
         if (is_mouse(path)) attach(path);
     }
 }
-static void *monitor_thread(void *arg) {   /* catch a hot-plugged mouse + apply live config edits */
+/* Catch a hot-plugged mouse + apply live config edits WITHOUT polling. We block on inotify and only act when a
+ * device node is actually added or the config file is actually written - no background re-opening of the
+ * touchscreen or other input devices on a timer. */
+static void *monitor_thread(void *arg) {
     (void)arg;
-    for (;;) { sleep(2); load_conf(); scan_mice(); }
+    int ino = inotify_init1(IN_CLOEXEC);
+    int wd_dev = ino >= 0 ? inotify_add_watch(ino, "/dev/input", IN_CREATE) : -1;
+    int wd_conf = ino >= 0 ? inotify_add_watch(ino, "/data/mpc-addins/midimouse", IN_CLOSE_WRITE | IN_MOVED_TO) : -1;
+    if (ino < 0 || (wd_dev < 0 && wd_conf < 0)) {        /* inotify unavailable: gentle slow fallback */
+        if (ino >= 0) close(ino);
+        for (;;) { sleep(30); load_conf(); scan_mice(); }
+    }
+    char buf[4096];
+    for (;;) {
+        ssize_t len = read(ino, buf, sizeof buf);        /* blocks until a device appears or the config is written */
+        if (len <= 0) { sleep(5); continue; }
+        int dev_changed = 0, conf_changed = 0;
+        for (char *p = buf; p + (ssize_t)sizeof(struct inotify_event) <= buf + len; ) {
+            struct inotify_event *ev = (struct inotify_event *)p;
+            if (ev->wd == wd_dev) dev_changed = 1; else if (ev->wd == wd_conf) conf_changed = 1;
+            p += sizeof(struct inotify_event) + ev->len;
+        }
+        if (conf_changed) load_conf();
+        if (dev_changed) { struct timespec ts = {0, 200 * 1000000}; nanosleep(&ts, NULL); scan_mice(); }  /* let udev settle */
+    }
     return NULL;
 }
 static void start_mouse_threads(void) {
