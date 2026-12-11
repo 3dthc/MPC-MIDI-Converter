@@ -8,7 +8,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 MPCTOOLS=${MPCTOOLS:-$HERE/../mpc-vst-plugins/tools}
 VER=${1:-1.0.0}
 SRC="$HERE/../lab/mouse/midimouse.c"
-ABOUT="Drive MPC editing from a USB mouse: wheel steps values, middle+scroll edits note length, right-click erases."
+ABOUT="Drive MPC from a USB mouse: wheel steps values, middle latches Shift, right-click cycles Grid tools, side buttons play/stop."
 rm -f "$HERE"/dist/*.zip
 cp "$HERE/../LICENSE" "$HERE/package/LICENSE"
 
