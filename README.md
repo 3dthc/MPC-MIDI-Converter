@@ -76,12 +76,12 @@ A folder conversion keeps the pack's own folder structure inside MIDI Converts.
 
 This repo also ships **MIDIMouse**, a separate addin that lets you drive MPC from a USB mouse. The wheel steps the
 selected value and scrolls lists, the middle button latches Shift, right-click cycles the Grid tools (pencil, eraser,
-select, zoom), and the side buttons on 5-button mice play and stop. The pointer and left-click stay native, and every
+mute on MPC OS 3.11+, select, zoom), and the side buttons on 5-button mice play and stop. The pointer and left-click stay native, and every
 button is remappable in a conf file that applies live.
 
 It's an addin (a library MPC preloads), not a plugin on a track, and needs root SSH access to the device.
 
-- **[Download MIDIMouse](https://github.com/3dthc/MPC-MIDI-Converter/releases/tag/midimouse-1.0.1)**: `MIDIMouse-<version>-mpc-armv7.zip` (Gen1) or `-mpc-aarch64.zip` (Gen2). Install steps are in the zip's `INSTALL.md`.
+- **[Download MIDIMouse](https://github.com/3dthc/MPC-MIDI-Converter/releases/tag/midimouse-1.0.2)**: `MIDIMouse-<version>-mpc-armv7.zip` (Gen1) or `-mpc-aarch64.zip` (Gen2). Install steps are in the zip's `INSTALL.md`.
 - **[Settings and button actions](addin/package/SETTINGS.md)**
 
 ## Building

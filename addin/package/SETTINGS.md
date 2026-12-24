@@ -17,7 +17,8 @@ All settings live in `/data/mpc-addins/midimouse/midimouse.conf` on the device (
 | `wheel_accel` | `1`+ | max steps per notch on a fast spin (`1` = off, higher = jumpier) |
 | `invert` | `0`/`1` | flip wheel direction |
 | `cc` | `0`/`1` | send a jog CC instead of the +/- buttons |
-| `tool1`..`tool4` | `x,y` | Grid tool-icon screen coords the `tool` action taps (pencil/eraser/select/zoom) |
+| `tool_layout` | `auto`, `4` or `5` | Grid tool icons the `tool` action cycles. `auto` follows the MPC OS version: pencil/eraser/select/zoom, with mute after eraser from 3.11 |
+| `tool1`..`tool8` | `x,y` | your own icon positions, in cycle order; they replace the layout |
 | `touch` | `/dev/input/eventN` | touchscreen device for the `tool` action |
 | `plus` `minus` `note_shift` `note_erase` `note_play` `note_stop` `note_rec` `note_menu` `note_main` | hex | panel note numbers |
 
@@ -50,5 +51,5 @@ Give it ~2 seconds after any edit, then move the mouse — the change is live.
 
 ## Tool-icon coordinates on other models
 
-`tool1`..`tool4` were captured on an MPC Live II. On a different screen size the taps may land off. To recapture,
+The built-in positions were captured on an MPC Live II. On a different screen size the taps may land off. To recapture,
 read the screen while tapping each icon (`touchcap` in the repo's `lab/mouse/`) and set the new `x,y` values.

@@ -35,6 +35,7 @@ __asm__(".symver dlvsym,dlvsym@GLIBC_2.4");
 #include <sys/select.h>
 #include <time.h>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,11 +70,25 @@ static char act_right[16]     = "tool";
 static char act_side_back[16] = "stop";    /* BTN_SIDE  - rear thumb button (5-button mice) */
 static char act_side_fwd[16]  = "play";    /* BTN_EXTRA - front thumb button (5-button mice) */
 /* "tool" action: cycle through on-screen Grid tool icons by injecting a tap at each (captured on an MPC Live II).
- * tool1 pencil, tool2 eraser, tool3 select. Coordinates are raw touchscreen units; edit toolN in the conf to retune. */
+ * Coordinates are raw touchscreen units (0..2048, portrait: y falls as the icon moves right). MPC OS 3.11 added Mute
+ * between the eraser and select, which moved the icons, so the layout follows the running MPC's version; toolN in the
+ * conf overrides it. */
+#ifndef MPC_EXE
+#define MPC_EXE "/proc/self/exe"
+#endif
+#ifndef CONF_PATH
+#define CONF_PATH "/data/mpc-addins/midimouse/midimouse.conf"
+#endif
+#define TOOLS 8
+struct layout { int n, x[TOOLS], y[TOOLS]; };
+static const struct layout LAYOUT_4 = {4, {165, 81, 135, 83}, {1360, 1105, 963, 758}};               /* pencil eraser select zoom */
+static const struct layout LAYOUT_5 = {5, {141, 141, 141, 141, 141}, {1392, 1232, 1074, 912, 754}};  /* pencil eraser mute select zoom */
 static char touch_dev[128] = "/dev/input/event0";
-static int tool_x[8] = {165, 81, 135, 83};
-static int tool_y[8] = {1360, 1105, 963, 758};
-static int tool_n = 4, tool_idx = 0, touch_fd = -1;
+static struct layout conf_tools;           /* toolN lines of the conf; x -1 = not set */
+static struct layout tools = {4, {165, 81, 135, 83}, {1360, 1105, 963, 758}};   /* in use, under shift_lock */
+static int tool_layout = 0;                /* conf: 0 auto, or 4 / 5 icons */
+static volatile int has_mute = 0;          /* the running MPC is 3.11 or later */
+static int tool_idx = 0, touch_fd = -1;
 
 static void *next_sym(const char *name) {
     static void *(*libc_dlsym)(void *, const char *);
@@ -110,11 +125,85 @@ static int parse_int(const char *s) {   /* 0x.. hex or plain decimal; no libc st
     }
     return v * sign;
 }
+/* 1 if buf holds an MPC version string of 3.11 or later: 3.<11..99>.<digits>.<digits>, not part of a longer number */
+static int find_311(const unsigned char *b, size_t n) {
+    for (size_t i = 0; i + 8 < n; i++) {
+        if (b[i] != '3' || b[i + 1] != '.') continue;
+        if (i && ((b[i - 1] >= '0' && b[i - 1] <= '9') || b[i - 1] == '.')) continue;
+        if (b[i + 2] < '1' || b[i + 2] > '9' || b[i + 3] < '0' || b[i + 3] > '9' || b[i + 4] != '.') continue;
+        if ((b[i + 2] - '0') * 10 + b[i + 3] - '0' < 11) continue;
+        size_t j = i + 5; while (j < n && b[j] >= '0' && b[j] <= '9') j++;
+        if (j == i + 5 || j + 1 >= n || b[j] != '.' || b[j + 1] < '0' || b[j + 1] > '9') continue;
+        return 1;
+    }
+    return 0;
+}
+/* the MPC program names its version in an ELF note at its start: "MPC\0" "3.11.0.12 (<hash>)" (seen on 3.9.1.2 and
+ * 3.11.0.12). 1 = 3.11 or later, 0 = older, -1 = no such note */
+static int note_311(const unsigned char *b, size_t n) {
+    for (size_t i = 0; i + 10 < n; i++) {
+        if (memcmp(b + i, "MPC", 4)) continue;
+        size_t j = i + 4; int v[2] = {0, 0}, k = 0;
+        for (; k < 2; k++, j++) {
+            size_t from = j;
+            while (j + 1 < n && j < from + 3 && b[j] >= '0' && b[j] <= '9') v[k] = v[k] * 10 + b[j++] - '0';
+            if (j == from || b[j] != '.') break;
+        }
+        if (k == 2) return v[0] > 3 || (v[0] == 3 && v[1] >= 11);
+    }
+    return -1;
+}
+/* no note: read the MPC program once, in pieces that overlap so a version across a boundary is still found */
+static int mpc_has_mute(const char *path) {
+    enum { CHUNK = 256 * 1024, KEEP = 32 };
+    int fd = open(path, O_RDONLY | O_CLOEXEC), hit = 0;
+    unsigned char *b = fd >= 0 ? malloc(KEEP + CHUNK) : NULL;
+    size_t have = 0; ssize_t r;
+    if (b && (r = read(fd, b, 4096)) > 0) {
+        int v = note_311(b, (size_t)r);
+        if (v >= 0) { free(b); close(fd); return v; }
+        lseek(fd, 0, SEEK_SET);
+    }
+    while (b && !hit && (r = read(fd, b + have, CHUNK)) > 0) {
+        size_t n = have + (size_t)r;
+        hit = find_311(b, n);
+        have = n < KEEP ? n : KEEP;
+        memmove(b, b + n - have, have);
+    }
+    free(b);
+    if (fd >= 0) close(fd);
+    return hit;
+}
+/* the icons to tap: this MPC's own layout, unless the conf moved them. Confs from before 1.0.2 carry the four-icon
+ * defaults and an upgrade keeps them, so exactly those values mean "not changed". */
+static void apply_tools(void) {
+    struct layout t = tool_layout == 4 ? LAYOUT_4 : tool_layout == 5 ? LAYOUT_5 : has_mute ? LAYOUT_5 : LAYOUT_4;
+    int stock = conf_tools.n == LAYOUT_4.n;
+    for (int i = 0; i < LAYOUT_4.n; i++) if (conf_tools.x[i] != LAYOUT_4.x[i] || conf_tools.y[i] != LAYOUT_4.y[i]) stock = 0;
+    if (conf_tools.n && !stock) {
+        for (int i = 0; i < conf_tools.n; i++) if (conf_tools.x[i] >= 0) { t.x[i] = conf_tools.x[i]; t.y[i] = conf_tools.y[i]; }
+        t.n = conf_tools.n > t.n || conf_tools.n >= LAYOUT_4.n ? conf_tools.n : t.n;
+    }
+    pthread_mutex_lock(&shift_lock);
+    tools = t;
+    if (tool_idx >= tools.n) tool_idx = 0;
+    pthread_mutex_unlock(&shift_lock);
+}
+static void *version_thread(void *arg) {   /* off MPC's own threads: the program is over 100 MB */
+    (void)arg;
+    struct sched_param sp = {0};            /* idle priority: a thread started by a realtime one would inherit that */
+    sched_setscheduler(0, SCHED_IDLE, &sp);
+    has_mute = mpc_has_mute(MPC_EXE);
+    apply_tools();
+    return NULL;
+}
 static void load_conf(void) {
     /* the packaged addin keeps its conf in its own folder; /data/midimouse.conf is the lab-loader fallback */
-    FILE *f = fopen("/data/mpc-addins/midimouse/midimouse.conf", "r");
+    FILE *f = fopen(CONF_PATH, "r");
     if (!f) f = fopen("/data/midimouse.conf", "r");
     if (!f) return;
+    conf_tools.n = 0; tool_layout = 0;
+    for (int i = 0; i < TOOLS; i++) conf_tools.x[i] = conf_tools.y[i] = -1;
     char line[160];
     while (fgets(line, sizeof line, f)) {
         char k[64] = "", v[64] = "";
@@ -146,13 +235,15 @@ static void load_conf(void) {
         else if (!strcmp(k, "btn_side_back")) snprintf(act_side_back, sizeof act_side_back, "%s", v);
         else if (!strcmp(k, "btn_side_fwd")) snprintf(act_side_fwd, sizeof act_side_fwd, "%s", v);
         else if (!strcmp(k, "touch")) snprintf(touch_dev, sizeof touch_dev, "%s", v);
+        else if (!strcmp(k, "tool_layout")) tool_layout = parse_int(v);   /* "auto" parses as 0 */
         else if (k[0]=='t' && k[1]=='o' && k[2]=='o' && k[3]=='l' && k[4]>='1' && k[4]<='8' && k[5]==0) {
             int n = k[4] - '1'; char *comma = strchr(v, ',');
-            if (comma) { *comma = 0; tool_x[n] = parse_int(v); tool_y[n] = parse_int(comma + 1);
-                         if (n + 1 > tool_n) tool_n = n + 1; }
+            if (comma) { *comma = 0; conf_tools.x[n] = parse_int(v); conf_tools.y[n] = parse_int(comma + 1);
+                         if (n + 1 > conf_tools.n) conf_tools.n = n + 1; }
         }
     }
     fclose(f);
+    apply_tools();
 }
 
 static void step(int dir) {   /* dir +1 up / -1 down (after invert) */
@@ -203,12 +294,11 @@ static void do_button(const char *act, int pressed) {
     }
     if (!pressed) return;                                          /* tap actions fire on press only */
     if (!strcmp(act, "tool")) {                                    /* cycle Grid tools: tap the next icon */
-        if (tool_n > 0) {
-            pthread_mutex_lock(&shift_lock);
-            int i = tool_idx; tool_idx = (tool_idx + 1) % tool_n;
-            pthread_mutex_unlock(&shift_lock);
-            inject_tap(tool_x[i], tool_y[i]);
-        }
+        pthread_mutex_lock(&shift_lock);
+        int x = tools.x[tool_idx], y = tools.y[tool_idx];
+        tool_idx = (tool_idx + 1) % tools.n;
+        pthread_mutex_unlock(&shift_lock);
+        if (x >= 0 && y >= 0) inject_tap(x, y);
         return;
     }
     int note = !strcmp(act, "erase") ? NOTE_ERASE
@@ -355,6 +445,7 @@ int snd_rawmidi_open(snd_rawmidi_t **in, snd_rawmidi_t **out, const char *name, 
         priv_fd = (pdesc && pdesc(*in, &pfd, 1) == 1) ? pfd.fd : -1;
         if (wake_fd[0] < 0 && pipe2(wake_fd, O_NONBLOCK | O_CLOEXEC) != 0) wake_fd[0] = wake_fd[1] = -1;
         load_conf();
+        pthread_t vt; if (pthread_create(&vt, NULL, version_thread, NULL) == 0) pthread_detach(vt);
         start_mouse_threads();
     }
     return r;
